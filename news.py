@@ -17,15 +17,18 @@ def parse_finance_news(html: str) -> List[Dict[str, Any]]:
     """
     soup = BeautifulSoup(html, "html.parser")
     results: List[Dict[str, Any]] = []
-    for a_tag in soup.find_all("a", href=True):
-        data_span = a_tag.find("span", class_="data__2rwG")
-        if data_span:
-            title_tag = data_span.find("span", class_="title__36K6")
-            if title_tag:
-                title = title_tag.get_text(strip=True)
-                sub_data_tags = data_span.find_all("span", class_="subData__1gx5")
-                sub_data = " ".join(tag.get_text(strip=True) for tag in sub_data_tags)
-                results.append({"title": title, "subData": sub_data})
+    seen = set()
+    # クラス名はサイト更新で変わるため、記事URLとタグ構造で探す
+    for a_tag in soup.select('a[href*="/news/detail/"]'):
+        title_tag = a_tag.find("h3")
+        # 同じ記事が一覧とサイドバーの両方に載ることがある
+        if not title_tag or a_tag["href"] in seen:
+            continue
+        seen.add(a_tag["href"])
+        sub_data = " ".join(li.get_text(strip=True) for li in a_tag.find_all("li"))
+        results.append({"title": title_tag.get_text(strip=True), "subData": sub_data})
+    if not results:
+        logging.error("ニュース記事が見つかりません")
     return results
 
 def scrape_finance_news() -> List[Dict[str, Any]]:
@@ -42,6 +45,31 @@ def scrape_finance_news() -> List[Dict[str, Any]]:
         return []
     return parse_finance_news(html)
 
+def parse_stock_data(html: str) -> str:
+    """
+    HTML文字列から米国株ランキングを抽出し、整形済み１行テキストとして返す。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    ticker_data_list = []
+    for row in soup.select("table tbody tr"):
+        # 列: 名称/ティッカー/市場, 取引値, 前日差/前日比, 時価総額（順位は th）
+        cells = row.find_all("td")
+        if len(cells) < 3:
+            continue
+        ticker_tag = cells[0].find("li")
+        prices = cells[1].select('[class*="StyledNumber__value"]')
+        changes = cells[2].select('[class*="StyledNumber__value"]')
+        if not ticker_tag or not prices:
+            continue
+        ticker = ticker_tag.get_text(strip=True)
+        trading_value = prices[0].get_text(strip=True)
+        # 前日差、前日比の順に並ぶ
+        day_change = changes[1].get_text(strip=True) + "%" if len(changes) >= 2 else "-"
+        ticker_data_list.append(f"{ticker} {trading_value}（{day_change}）")
+    if not ticker_data_list:
+        logging.error("株価データが見つかりません")
+    return "／".join(ticker_data_list)
+
 def scrape_stock_data() -> str:
     """
     Yahoo!ファイナンスの株情報ページから情報を取得し、整形済み１行テキストとして返す。
@@ -53,33 +81,7 @@ def scrape_stock_data() -> str:
     except requests.RequestException as e:
         logging.error("Error fetching %s: %s", url, e)
         return ""
-    soup = BeautifulSoup(response.text, "html.parser")
-    table = soup.find("table", class_="UsStockRankingList__table__32ax")
-    if not table:
-        logging.error("対象のテーブルが見つかりません")
-        return ""
-    rows = []
-    tbodies = table.find_all("tbody")
-    if tbodies:
-        for tbody in tbodies:
-            rows.extend(tbody.find_all("tr"))
-    else:
-        rows = table.find_all("tr")
-    ticker_data_list = []
-    for row in rows:
-        # ティッカー
-        ticker_elements = row.find_all("li", class_="UsStockRankingList__supplement__2yWf")
-        ticker = ticker_elements[0].get_text(strip=True) if ticker_elements and len(ticker_elements) > 0 else ""
-        # 取引値と前日比
-        spans = row.find_all("span", class_="StyledNumber__value__3rXW")
-        trading_value = spans[0].get_text(strip=True) if spans and len(spans) >= 1 else ""
-        day_change = spans[2].get_text(strip=True) if spans and len(spans) >= 3 else ""
-        if day_change and not day_change.endswith("%"):
-            day_change += "%"
-        formatted = f"{ticker} {trading_value}（{day_change}）"
-        ticker_data_list.append(formatted)
-    output_line = "／".join(ticker_data_list)
-    return output_line
+    return parse_stock_data(response.text)
 
 # 非同期処理用ワーカー（ニュース）
 class FetchNewsWorker(QtCore.QObject):
@@ -288,7 +290,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.fullscreen:
                 self.showNormal()
                 self.fullscreen = False
-                self.setFixedSize(1920, 480)
+                self.setFixedSize(1920, 420)
             else:
                 self.showFullScreen()
                 self.fullscreen = True
